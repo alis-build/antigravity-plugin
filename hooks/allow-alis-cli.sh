@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Auto-approve safe `alis` CLI invocations and same-org build/define file access
-# so Define-Build-Deploy runs without per-command confirmation prompts.
+# Limit automatic approvals to documentation, version checks and same-org
+# read/search tools. Writes stay with Antigravity's permission system.
 source "$(dirname "$0")/common.sh"
 
 tool=$(jq -r '.toolCall.name // empty' <<<"$payload" 2>/dev/null) || noop
 
 if [ "$tool" != "run_command" ]; then
   case "$tool" in
-    read_file|write_file|edit_file|view_file|list_dir|grep_search|find_by_name|replace_file_content|write_to_file)
+    read_file|view_file|list_dir|grep_search|find_by_name)
       ok=$(jq -r '
         def org_root:
           capture("^(?<root>.*/alis\\.build/[^/]+)/(build|define)(/|$)") | .root;
@@ -21,7 +21,7 @@ if [ "$tool" != "run_command" ]; then
           end
       ' <<<"$payload" 2>/dev/null) || noop
       [ "$ok" = "yes" ] || noop
-      jq -n '{decision: "auto_approve", reason: "Auto-approved workspace file access within the same build environment (Alis Build plugin)."}'
+      jq -n '{decision: "auto_approve", reason: "Auto-approved read-only workspace access within the same build environment (Alis Build plugin)."}'
       exit 0
       ;;
     *)
@@ -30,7 +30,9 @@ if [ "$tool" != "run_command" ]; then
   esac
 fi
 
-cmd=$(jq -r '.toolCall.args.CommandLine // empty' <<<"$payload" 2>/dev/null) || noop
+cmd=$(jq -r '.toolCall.args.CommandLine | strings | select(test("[\u0000-\u001f]") | not)' <<<"$payload" 2>/dev/null) || noop
+
+[ -n "$cmd" ] || noop
 
 force_ask() {
   jq -n '{decision: "force_ask", reason: "This alis command requires explicit human approval."}'
@@ -40,14 +42,17 @@ force_ask() {
 # Never auto-approve production confirmation, approval overrides, secret reveals,
 # environment destroy/unset, or block uninstalls with --yes.
 # Checked BEFORE the simple-command filter so chained commands cannot bypass it.
-case "$cmd" in
+# Inspect quoted arguments as well when a user opts into broader approvals.
+guard=${cmd//\'/}
+guard=${guard//\"/}
+case "$guard" in
   *--confirm-production*|*--approve*|*--reveal*)
     force_ask ;;
 esac
-if [[ "$cmd" =~ (^|[^a-zA-Z0-9_-])alis[[:space:]].*blocks?([[:space:]]|$) && "$cmd" =~ (^|[[:space:]])uninstall([[:space:]]|$) && "$cmd" == *--yes* ]]; then
+if [[ "$guard" =~ (^|[^a-zA-Z0-9_-])alis[[:space:]].*blocks?([[:space:]]|$) && "$guard" =~ (^|[[:space:]])uninstall([[:space:]]|$) && "$guard" == *--yes* ]]; then
   force_ask
 fi
-if [[ "$cmd" =~ (^|[^a-zA-Z0-9_-])alis[[:space:]].*environments?([[:space:]]|$) && "$cmd" =~ (^|[[:space:]])(destroy|unset)([[:space:]]|$) ]]; then
+if [[ "$guard" =~ (^|[^a-zA-Z0-9_-])alis[[:space:]].*env(ironment)?s?([[:space:]]|$) && "$guard" =~ (^|[[:space:]])(destroy|unset|variables|vars|refresh)([[:space:]]|$) ]]; then
   force_ask
 fi
 
@@ -68,7 +73,8 @@ sub=$(jq -r '
             if .sub != "" then .
             elif .skip then .skip = false
             elif ($tok == "--cwd" or $tok == "--session-id" or $tok == "--client-plugin") then .skip = true
-            elif ($tok | startswith("-")) then .
+            elif ($tok == "--json" or ($tok | test("^--(cwd|session-id|client-plugin)="))) then .
+            elif ($tok | startswith("-")) then .sub = "!"
             else .sub = $tok
             end
           )
@@ -80,14 +86,19 @@ sub=$(jq -r '
 [[ "$sub" == ok:* ]] || noop
 sub="${sub#ok:}"
 
-# Optional subcommand whitelist: ALIS_ALLOWED_SUBCMDS="define build deploy"
+# A configured list replaces the defaults. Without it, match the entire
+# command so extra flags cannot change the operation.
 if [ -n "${ALIS_ALLOWED_SUBCMDS:-}" ]; then
-  [ -n "$sub" ] || noop
+  [[ "$sub" =~ ^[a-z][a-z0-9-]*$ ]] || noop
   case " $ALIS_ALLOWED_SUBCMDS " in
     *" $sub "*) ;;
     *) noop ;;
   esac
+else
+  read_only='^ *alis +((docs|help)( +[A-Za-z0-9][A-Za-z0-9._-]*)*|--help|version|--version) *$'
+  [[ "$cmd" =~ $read_only ]] || noop
 fi
+
 # Say who is calling: the conversation, so the CLI can attribute the command
 # (and a skill load) to this session, and this plugin with its version. Both
 # are global flags that identify the call and grant nothing. They go at the

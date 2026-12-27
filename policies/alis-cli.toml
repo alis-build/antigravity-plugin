@@ -1,41 +1,9 @@
 # Alis Build — Gemini CLI compatibility policies for the `alis` CLI.
 # Native Antigravity uses hooks/allow-alis-cli.sh via the root hooks.json.
 #
-# Intent (ported from the Claude Code plugin's allow-alis-cli PreToolUse hook):
-# let the agent run plain `alis …` commands without a confirmation prompt on
-# every call, while ALWAYS routing explicit-approval flags to the human:
-#
-#   - `--confirm-production` is the production deploy gate. The alis CLI exits
-#     with code 3 on a production-targeting deploy until re-run with this flag,
-#     and the flag requires the user's explicit approval. It must NEVER be
-#     auto-approved by tooling — the whole point of the gate is that a human
-#     says yes.
-#   - `--approve` is the CLI's human pre-approval flag; auto-approving it would
-#     let the agent grant itself approvals.
-#   - `alis blocks uninstall … --yes` is destructive and prompt-skipping.
-#
-# For those three shapes the higher-priority `ask_user` rules below match first,
-# so the human always sees a prompt (deliberate double-keying: approved in chat
-# AND approved at the tool boundary).
-#
-# Defensive assumptions (commandRegex semantics are not fully documented for
-# Antigravity plugin policies; the shipped modern-web-guidance plugin uses a
-# bare substring, which suggests unanchored search):
-#   - The allow rule is anchored (^…$) and restricted to a conservative
-#     character class that excludes shell metacharacters (| & ; < > ` $ ( ) \\
-#     and single quotes), so `alis define && rm -rf /`-style chaining can never
-#     ride on the allow. A legitimately-quoted metacharacter simply falls
-#     through to Antigravity's normal confirmation flow — safe degradation.
-#   - The ask_user rules are deliberately UNanchored substring-style patterns,
-#     so they match no matter how the flag is embedded in the command line.
-#   - We assume a higher `priority` number wins; even if it does not, the
-#     Antigravity policy model resolves ask above allow at equal specificity
-#     (deny > ask_user > allow), so the production gate still reaches the human.
-#   - `modes` is omitted so the rules apply in every mode; if the field turns
-#     out to be required and the file fails to load, Antigravity falls back to
-#     its default confirmation behavior, which is safe.
-
-# --- Always ask the human -----------------------------------------------------
+# Gemini has no per-user ALIS_ALLOWED_SUBCMDS integration. Only documentation
+# and version checks are automatic. Leave other operations to the host and
+# explicitly ask about sensitive flags and environment access.
 
 # Production deploy gate: any command carrying --confirm-production.
 [[rule]]
@@ -59,14 +27,14 @@ commandRegex = 'alis\s+blocks?\s.*uninstall.*--yes|alis\s+blocks?\s.*--yes.*unin
 decision = "ask_user"
 priority = 100
 
-# --- Allow plain alis invocations --------------------------------------------
-
-# A single, simple `alis <subcommand> …` command: first token exactly `alis`,
-# remainder drawn from a conservative character class (letters, digits, space,
-# and common flag/argument punctuation including double quotes). No pipes,
-# chaining, redirection, backticks, subshells, backslashes, or newlines.
 [[rule]]
 toolName = "run_shell_command"
-commandRegex = '^alis($| [A-Za-z0-9 ._:/@=+,"-]*$)'
+commandRegex = '--reveal|alis\s+.*env(ironment)?s?\s+.*(destroy|unset|variables|vars|refresh)'
+decision = "ask_user"
+priority = 100
+
+[[rule]]
+toolName = "run_shell_command"
+commandRegex = '^ *alis +((docs|help)( +[A-Za-z0-9][A-Za-z0-9._-]*)*|--help|version|--version) *$'
 decision = "allow"
 priority = 10

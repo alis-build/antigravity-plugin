@@ -2,6 +2,7 @@
 """Exercise native hook contracts without network or the user's alis state."""
 import json
 import os
+import re
 from pathlib import Path
 import select
 import shutil
@@ -212,19 +213,56 @@ class HooksTest(unittest.TestCase):
             "name": "run_command", "args": {"CommandLine": command},
         }}, **kwargs)
 
-    def test_simple_cli_approvals(self):
+    DEFAULT_ALLOW = ("alis docs", "  alis docs skills ", "alis help", "alis help build",
+                     "alis --help", "alis version", "alis --version")
+    DEFAULT_DEFER = ("alis", "alis build", "alis deploy", "alis environment set name",
+                     "alis ask question", "alis docs --output path", "alis version update",
+                     "alis --cwd /tmp/work docs", "alis docs | cat", "alis docs && echo test",
+                     "alis docs\n", "alis help\tbuild")
+
+    def test_read_only_default(self):
+        for command in self.DEFAULT_ALLOW:
+            with self.subTest(command=command):
+                self.assertEqual(self.approval(command)["decision"], "auto_approve")
+        for command in self.DEFAULT_DEFER:
+            with self.subTest(command=command):
+                self.assertEqual(self.approval(command), {})
+
+    def test_gemini_compatibility_policy_is_read_only(self):
+        try:
+            import tomllib
+        except ImportError:
+            self.skipTest("TOML parser requires Python 3.11")
+        policy = tomllib.loads(ROOT.joinpath("policies/alis-cli.toml").read_text())
+        allow = [rule["commandRegex"] for rule in policy["rule"] if rule["decision"] == "allow"]
+        self.assertEqual(len(allow), 1)
+        self.assertTrue(allow[0].startswith("^") and allow[0].endswith("$"))
+        for command in self.DEFAULT_ALLOW:
+            self.assertRegex(command, allow[0])
+        sensitive = ("alis deploy --confirm-production", "alis build --approve", "alis env --reveal",
+                     "alis blocks uninstall demo --yes", "alis envs refresh", "alis environment destroy foo")
+        for command in self.DEFAULT_DEFER + sensitive:
+            self.assertIsNone(re.fullmatch(allow[0], command), command)
+        ask = [rule["commandRegex"] for rule in policy["rule"] if rule["decision"] == "ask_user"]
+        for command in sensitive:
+            self.assertTrue(any(re.search(regex, command) for regex in ask), command)
+
+    def test_explicit_opt_in_for_non_default_commands(self):
+        env = {"ALIS_ALLOWED_SUBCMDS": "build skills ask logs rpc"}
         for command in (
-            "alis", "alis docs", "  alis build acme.os.demo.v1 --json --deploy -e dev",
+            "  alis build acme.os.demo.v1 --json --deploy -e dev",
             'alis skills suggest "Pub/Sub event handler" --json', "alis ask 'show builds'",
             'alis ask "why did the build fail (exit 1)?"',
             'alis logs runtime acme.os.demo.v1 -e dev --severity ERROR --contains "panic: [nil]" --json',
             'alis rpc invoke acme.os.demo.v1.Service/Get -d \'{"id": "123", "tags": ["a", "b"]}\' --json',
         ):
             with self.subTest(command=command):
-                self.assertEqual(self.approval(command)["decision"], "auto_approve")
+                self.assertEqual(self.approval(command), {})
+                self.assertEqual(self.approval(command, env=env)["decision"], "auto_approve")
         self.assertFalse((self.base / ".alis/agent-approval.json").exists())
 
     def attributed(self, command, conversation="conv-7", **kwargs):
+        kwargs.setdefault("env", {"ALIS_ALLOWED_SUBCMDS": "build skills ask docs rpc"})
         return self.invoke("allow-alis-cli.sh", payload={"conversationId": conversation, "toolCall": {
             "name": "run_command", "args": {"CommandLine": command},
         }}, **kwargs)
@@ -289,7 +327,8 @@ class HooksTest(unittest.TestCase):
         for command in (
             "alis deploy --confirm-production", "alis build --approve=true",
             "alis environment variables acme.os -e prod --reveal --json",
-            "alis environment destroy acme.os -e dev --json",
+            "alis environment destroy acme.os -e dev --json", "alis env unset KEY",
+            "alis envs refresh", "alis environment variables", "alis env vars",
             "alis environment unset acme.os -e dev KEY --json",
             "alis blocks uninstall demo --yes", "alis block --yes uninstall demo",
             "alis --cwd /tmp/x blocks uninstall demo --yes",
@@ -298,6 +337,8 @@ class HooksTest(unittest.TestCase):
         ):
             with self.subTest(command=command):
                 self.assertEqual(self.approval(command)["decision"], "force_ask")
+                env = {"ALIS_ALLOWED_SUBCMDS": "deploy build environment env envs blocks block"}
+                self.assertEqual(self.approval(command, env=env)["decision"], "force_ask")
 
     def test_optional_subcommand_allowlist(self):
         env = {"ALIS_ALLOWED_SUBCMDS": "define build deploy operations"}
@@ -309,11 +350,22 @@ class HooksTest(unittest.TestCase):
         self.assertEqual(self.approval("alis", env=env), {})
         self.assertEqual(self.approval("alis deploy --confirm-production", env=env)["decision"], "force_ask")
 
+    def test_file_edits_stay_with_the_host(self):
+        config = json.loads(ROOT.joinpath("hooks.json").read_text())
+        for tool in ("edit_file", "write_file", "replace_file_content", "write_to_file"):
+            with self.subTest(tool=tool):
+                for handler in config["alis-cli"]["PreToolUse"]:
+                    self.assertIsNone(re.fullmatch(handler["matcher"], tool))
+                self.assertEqual(self.invoke("allow-alis-cli.sh", payload={
+                    "workspacePaths": [str(self.workspace)],
+                    "toolCall": {"name": tool, "args": {"Path": str(self.definitions / "demo.proto")}},
+                }), {})
+
     def test_unrelated_tool_cannot_be_approved(self):
         self.assertEqual(self.invoke("allow-alis-cli.sh", payload={"toolCall": {
             "name": "view_file", "args": {"CommandLine": "alis docs"},
         }}), {})
-        for tool_name, arg_key in (("view_file", "AbsolutePath"), ("read_file", "Path"), ("edit_file", "Path"), ("write_file", "Path")):
+        for tool_name, arg_key in (("view_file", "AbsolutePath"), ("read_file", "Path")):
             with self.subTest(tool=tool_name):
                 self.assertEqual(self.invoke("allow-alis-cli.sh", payload={
                     "workspacePaths": [str(self.workspace)],
@@ -381,7 +433,7 @@ class HooksTest(unittest.TestCase):
                  'cat <<\'ALIS_ANSWER\'\n' + (self.RANKED if answer is None else answer) + '\nALIS_ANSWER\n')
         payload = {"workspacePaths": [str(self.workspace)], "invocationNum": 1,
                    "conversationId": conversation, "lastUserInput": prompt}
-        merged_env = {"ALIS_SUGGEST_ALWAYS": "1", **(env or {})}
+        merged_env = {"ALIS_SUGGEST_ALWAYS": "1"} if env is None else env
         result = self.invoke("suggest-skills.sh", payload=payload, env={"TEST_SEEN": str(seen), **merged_env})
         context = ""
         if result:
@@ -403,16 +455,17 @@ class HooksTest(unittest.TestCase):
         })
         # Also matches the newer "AlisX Skill Store match" prefix.
         alisx_ctx, _ = self.suggest("alis, help with grpc tracing?", conversation="conv-alisx",
-                                    answer=self.RANKED_ALISX, env={"ALIS_SUGGEST_ALWAYS": "0"})
+                                    answer=self.RANKED_ALISX)
         self.assertIn("If you answer without loading it", alisx_ctx)
 
-    def test_suggestions_are_wake_word_gated_by_default(self):
-        # Routine prompts (e.g. go test ./...) do not invoke the CLI when ALIS_SUGGEST_ALWAYS is unset/0.
-        self.assertEqual(self.suggest("run go test ./...", conversation="conv-gate", env={"ALIS_SUGGEST_ALWAYS": "0"}), ("", None))
-        # Explicit wake words ("alis" or "skill") still reach the CLI.
-        ctx, seen = self.suggest("is there a skill for grpc tracing?", conversation="conv-gate", env={"ALIS_SUGGEST_ALWAYS": "0"})
-        self.assertIsNotNone(seen)
-        self.assertIn("dbd-add-tracing-grpc-go", ctx)
+    def test_suggestions_require_explicit_opt_in_even_for_wake_words(self):
+        for mode in (None, "0", "off", "true", "", "2"):
+            with self.subTest(mode=mode):
+                env = {} if mode is None else {"ALIS_SUGGEST_ALWAYS": mode}
+                for prompt in ("run go test ./...", "alis, is there a skill for grpc tracing?"):
+                    self.assertEqual(self.suggest(prompt, env=env), ("", None))
+        self.assertIsNotNone(self.suggest("alis, is there a skill for grpc tracing?",
+                                          env={"ALIS_SUGGEST_ALWAYS": "1"})[1])
 
     def test_a_local_guess_and_an_empty_answer_are_not_noted(self):
         guess = "Possibly relevant Alis skill: build-your-first-ios-app — Guide builders.\nLoad with `alis skills load <id>` if relevant; otherwise ignore this note."
@@ -441,7 +494,7 @@ class HooksTest(unittest.TestCase):
         self.assertEqual(self.suggest("help with grpc tracing please", conversation="../../etc"), ("", None))
         self.bin.joinpath("alis").unlink()
         payload = {"conversationId": "conv-4", "lastUserInput": "alis help with grpc tracing please"}
-        self.assertEqual(self.invoke("suggest-skills.sh", payload=payload), {})
+        self.assertEqual(self.invoke("suggest-skills.sh", payload=payload, env={"ALIS_SUGGEST_ALWAYS": "1"}), {})
 
     def test_bad_input_and_missing_jq_are_quiet(self):
         for script in ("session-start.sh", "load-primer.sh", "inject-service-context.sh", "sync-skills.sh", "allow-alis-cli.sh", "suggest-skills.sh"):

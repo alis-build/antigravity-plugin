@@ -15,9 +15,9 @@ Use this plugin to let Google Antigravity work with build environments, products
 - A concise Define-Build-Deploy refresher always in context as a plugin rule (`rules/alis-build.md`), plus four topic rules (`model_decision`) the agent reads when the work calls for them: protobuf contracts, a service's `infra/` Terraform, the playground, and dependency pins. Only their one-line descriptions sit in context until needed. Set `ALIS_PRIMER=full` if you also want the full `context/dbd-primer.md` injected at `SessionStart`.
 - A single consolidated `SessionStart` hook (`hooks/session-start.sh`) that checks CLI compatibility, detaches a background catalogue refresh (`alis skills sync --cache-only --harness antigravity`), and emits one concise workspace pointer with package IDs and build/define counterparts when inside an `alis.build` workspace (including `infra/` and `.playground/`). Outside an `alis.build` workspace with an up-to-date CLI, it stays completely silent.
 - Quiet, local-first discovery and capture skills: `alis-discover` activates on platform-shaped work (never on generic coding just because you are inside a workspace), probes the local catalogue in ~40ms, and loads a registry skill only on a distinctive match; `alis-capture` turns just-completed work into a reusable team skill; `alis-getting-started` walks newcomers through their first Define-Build-Deploy cycle.
-- Wake-word-gated Skill store suggestions on `PreInvocation`: by default (`ALIS_SUGGEST_ALWAYS=0`), `hooks/suggest-skills.sh` only queries `alis skills suggest --hook` when a prompt mentions `alis` or `skill`, keeping routine coding/test turns free of synchronous network latency and false-positive cards. Set `ALIS_SUGGEST_ALWAYS=1` to query on every prompt, or `ALIS_SUGGEST_ALWAYS=off` to disable it.
-- `alis` commands carry the conversation id and the plugin version (`--session-id`, `--client-plugin`), so a skill load or a build is attributed to the session it came from. Needs `alis` 1.187.18 or later.
-- A native tool hook that lets plain `alis …` commands and same-org build/define file tools run without a confirmation prompt on every call, while `--confirm-production` (the production deploy gate), `--approve`, `--reveal`, `alis environment destroy|unset`, and `alis blocks uninstall … --yes` always reach you for confirmation.
+- Automatic Skill store suggestions are off by default, even for prompts mentioning Alis or skills. To enable them, set `ALIS_SUGGEST_ALWAYS=1` in the environment that starts Antigravity. This passes prompt text, the conversation ID and the workspace path to the CLI, which can send eligible prompts to the Skill store. Unset the variable or set it to `0` or `off` to disable this hook. Local discovery and catalogue refresh work independently.
+- Automatically approved `alis` commands can carry the conversation ID and plugin version (`--session-id`, `--client-plugin`) with a compatible CLI.
+- By default the plugin approves help, documentation and version checks, plus same-organization reads and searches in `build` and `define`. Antigravity handles all file writes and edits through its usual permission settings.
 
 ## Before You Start
 
@@ -70,9 +70,15 @@ Show recent builds for product os in build environment alis.
 Review the latest deploy logs for this service and suggest the next action.
 ```
 
-Antigravity will ask before running tools that require approval.
+### Approval settings
 
-The plugin's `PreToolUse` hook answers `auto_approve` for single, simple `alis ...` commands (including balanced single/double-quoted JSON or query arguments and leading global flags like `--cwd`), as well as same-org `build`/`define` file and search tools. Commands with shell expansion, chaining or redirection fall through to Antigravity's normal confirmation flow. Commands carrying `--confirm-production` or `--approve`, and `alis blocks uninstall … --yes`, return `force_ask`, which prompts even when permissions were previously cached. To restrict auto-approval, set `ALIS_ALLOWED_SUBCMDS` to a space-separated list (e.g. `ALIS_ALLOWED_SUBCMDS="define build deploy operations"`); unset means every subcommand.
+By default `PreToolUse` approves only `alis docs` and `alis help` with optional plain topic names, plus `alis --help`, `alis version` and `alis --version`. Builds, deploys and other operations follow host permissions.
+
+To replace these defaults, set `ALIS_ALLOWED_SUBCMDS` to a space-separated list such as `docs help version`. A grant applies to the whole named subcommand, including operations that can change state. Review existing lists when upgrading. The hook defers shell expansion, chaining and redirection to Antigravity.
+
+The hook requests confirmation for explicit approval flags, production confirmation, secret reveals, environment variable access, refresh, destroy and unset, and block removals using `--yes`. Gemini CLI compatibility policies use the same read-only default and do not read `ALIS_ALLOWED_SUBCMDS`.
+
+Restart Antigravity after changing these settings.
 
 ## Skills
 
@@ -89,12 +95,12 @@ Antigravity uses a root-level `hooks.json` with named hooks, camelCase inputs an
 | Claude behaviour | Antigravity adaptation |
 | --- | --- |
 | `SessionStart` primer, service context, CLI check, catalogue refresh | Single consolidated `hooks/session-start.sh` runs once at `SessionStart`, detaches `sync --cache-only --harness antigravity`, and emits at most one `systemMessage` (service pointers + CLI upgrade notice if outdated). The DBD refresher is an `always_on` rule (`rules/alis-build.md`), so the 185-line primer is only injected when `ALIS_PRIMER=full`. |
-| `UserPromptSubmit` skill suggestions | `PreInvocation` carries the most recent prompt as `lastUserInput`. `hooks/suggest-skills.sh` is wake-word gated (`alis`/`skill`) by default (`ALIS_SUGGEST_ALWAYS=0`; set `1` for every prompt or `off` to disable) and asks once per prompt with a 2s timeout, dropping local guesses. Native `alis-discover` handles quiet platform-shaped routing. |
-| `PreToolUse` on `Bash` | `PreToolUse` on `run_command` and file/search tools (`read_file`, `write_file`, `edit_file`, plus IDE tool names) reads `toolCall.args` and returns `auto_approve` or `force_ask` (including `--confirm-production`, `--approve`, `--reveal`, `environment destroy|unset`, and `blocks uninstall --yes`). Approved `alis` commands get `overwrite` with `--session-id` and `--client-plugin` appended. |
+| `UserPromptSubmit` skill suggestions | When explicitly enabled, `PreInvocation` asks the CLI once per prompt with a two-second timeout. Native `alis-discover` remains available independently. |
+| `PreToolUse` on `Bash` | `PreToolUse` handles `run_command` and read/search tools. Approved CLI commands can receive `--session-id` and `--client-plugin`. Writes and edits remain under host control. |
 
 Three facts about Antigravity's hooks shape this, each checked against a real `agy` (1.5.5):
 
-- `PreInvocation` fires before every model call, not once per prompt. Only `suggest-skills.sh` runs there under `alis-context`, and it asks at most once per prompt.
+- `PreInvocation` fires before every model call. With suggestions enabled, `suggest-skills.sh` asks at most once per prompt.
 - Every hook that returns `injectSteps` renders a collapsible card in the UI, so `SessionStart` is consolidated into one script and stays silent outside `alis.build` workspaces when the CLI is up to date.
 - Glob-triggered rules never activated, from a plugin or from a workspace, on reading or editing a matching file. `model_decision` rules do: the topic rules use that trigger.
 
